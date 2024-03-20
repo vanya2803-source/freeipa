@@ -38,3 +38,4 @@ FreeIPA design documentation
    id-mapping.md
    audit-ipa-api.md
    sysaccounts.md
+   ipa_to_ipa_trust.md
