@@ -1,0 +1,12 @@
+dn: ou={{ pkey }},{{ suffix }}
+objectClass: top
+objectClass: dd-top
+objectclass: organizationalUnit
+instanceType: 4
+ou: {{ pkey }}
+name: {{ pkey }}
+objectGUID:: {{ guid }}
+objectCategory: CN=Organizational-Unit,CN=Schema,CN=Configuration,{{ suffix }}
+aci: (targetattr = "member || memberof || grouptype")(version 3.0;acl "permission:System: Read Only group membership access";allow (compare,read,search) userdn = "ldap:///all";)
+aci: (targetattr = "uidnumber || gidnumber || homedirectory")(version 3.0;acl "permission:System: Read Only POSIX attributes access";allow (compare,read,search) userdn = "ldap:///all";)
+aci: (targetattr = "useraccountcontrol || primarygroupid || samaccountname || samaccounttype || mail || sn || givenname || userprincipalname || displayname || msds-phoneticdisplayname")(version 3.0;acl "permission:System: Read Only account access";allow (compare,read,search) userdn = "ldap:///all";)

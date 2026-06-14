@@ -9,3 +9,15 @@ objectClasses: (2.16.840.1.113730.3.8.26.9 NAME 'gcObject'
     AUXILIARY
     MUST ( gcuuid )
     X-ORIGIN 'IPA')
+objectClasses: (1.2.643.2.101.1.10.100.10.220 NAME 'dd-top'
+    DESC 'dd-top'
+    ABSTRACT
+    MUST ( objectClass $ objectCategory $ instanceType )
+    MAY ( whenCreated $ whenChanged $ wellKnownObjects $ uSNLastObjRem $
+          uSNCreated $ uSNChanged $ subRefs $ repsTo $ repsFrom $
+          replUpToDateVector $ replPropertyMetaData $ name $
+          proxiedObjectName $ partialAttributeSet $
+          partialAttributeDeletionList $ objectGUID $
+          distinguishedName $ isRecycled $ isDeleted $ flags $
+          dSCorePropagationData $ displayName $ description $ cn )
+    X-ORIGIN 'MS-WSPP')

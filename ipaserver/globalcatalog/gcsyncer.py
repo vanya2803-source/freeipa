@@ -18,8 +18,13 @@ from ipapython import ipaldap
 from ipapython.dn import DN
 from ipaserver.globalcatalog.transfo import GCTransformer
 from ipaserver.globalcatalog.transfo import get_dn_from_cn
+from ipaserver.globalcatalog.transfo import get_dn_from_dn
 from ipaserver.globalcatalog.transfo import rename_group_dn
 
+
+#
+#logging.basicConfig(level=logging.INFO)
+#
 logger = logging.getLogger(__name__)
 
 OBJCLASS_ATTR = 'objectClass'
@@ -70,16 +75,22 @@ class AddLDIF(LDIFParser):
     def handle(self, dn, entry):
         try:
             newentry = self._conn.make_entry(DN(dn), entry)
+            #FIXME: GIT
+            if b'organizationalUnit' in newentry['objectClass']:
+                newentry['objectClass'].append(b'dd-top')
+            #
             self._conn.add_entry(newentry)
         except errors.DuplicateEntry:
-            logger.error("Entry %s already exists", dn)
+            logger.error("Entry %s already exists" % dn)
+        #FIXME
+        except Exception as e:
+            logger.error("Error: %s", str(e))
 
 
 class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
     def __init__(self, *args, **kwargs):
         self.api = kwargs['ipa_api']
         del kwargs['ipa_api']
-
         # Initialise the LDAP Connection first
         ldap.ldapobject.ReconnectLDAPObject.__init__(self, *args, **kwargs)
         # Now prepare the data store
@@ -90,6 +101,7 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
 
         self.users_dn = DN(self.api.env.container_user, self.api.env.basedn)
         self.groups_dn = DN(self.api.env.container_group, self.api.env.basedn)
+        self.oues_dn = DN('cn=ou,cn=dynamicdirectory', self.api.env.basedn)
 
         ldapuri_ds = ipaldap.get_ldap_uri(realm=self.api.env.realm,
                                           protocol='ldapi')
@@ -107,11 +119,14 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
         self._init_data()
 
         self.application_add = {b'person': self.user_add,
-                                b'groupofnames': self.group_add}
+                                b'groupofnames': self.group_add,
+                                b'organizationalunit': self.ou_add}
         self.application_mod = {b'person': self.user_mod,
-                                b'groupofnames': self.group_mod}
+                                b'groupofnames': self.group_mod,
+                                b'organizationalunit': self.ou_mod}
         self.application_del = {b'person': self.user_del,
-                                b'groupofnames': self.group_del}
+                                b'groupofnames': self.group_del,
+                                b'organizationalunit': self.ou_del}
 
     def _init_data(self):
         """Initialize the internal data from the content of GC.
@@ -142,16 +157,25 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
                 entries, _truncated = self.gc_conn.find_entries(
                     filter=object['filter'],
                     attrs_list=['gcuuid', 'cn', 'uid'],
-                    base_dn=DN("cn=users", self.api.env.basedn),
+                    #base_dn=DN("cn=users", self.api.env.basedn),
+                    base_dn=DN(self.api.env.basedn),
                     scope=ldap.SCOPE_SUBTREE, time_limit=None, size_limit=None)
 
                 for entry in entries:
                     entry_dict = dict()
                     entry_dict['objectclass'] = object['objclass']
                     # Set the originating DN on DS side
+                    if not 'cn=users' in str(entry.dn):
+                        dn_domain = str(self.api.env.basedn)
+                        #dn_without_domain = str(self.oues_dn)
+                        dn_without_domain = str(self.oues_dn).replace(dn_domain, '')
+                        suffix = DN('%s%s' % (dn_without_domain, str(self.api.env.basedn)))
+                    else:
+                        suffix = object['orig_dn_container']
                     entry_dict['dn'] = object['orig_dn_format'].format(
                         entry[object['orig_dn_attr']][0],
-                        object['orig_dn_container'])
+                        suffix)
+                        #object['orig_dn_container'])
                     entry_dict['cn'] = entry['cn'][0]
                     uuid = entry['gcuuid'][0]
                     self.__data['uuids'][uuid] = entry_dict
@@ -162,6 +186,7 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
 
         # Read the last cookie that was processed before shutdown
         cookie = self._get_saved_cookie()
+        cookie = None
         self.syncrepl_set_cookie(cookie)
 
     def shutdown(self):
@@ -208,16 +233,19 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
         present_objclasses = set(
             o.lower() for o in attrs[OBJCLASS_ATTR]
         )
+
         oc = None
         if b'ipantuserattrs' in present_objclasses:
             oc = b'person'
         elif b'ipantgroupattrs' in present_objclasses:
             oc = b'groupofnames'
-        elif b'groupofnames' in present_objclasses:
+        elif b'groupofnames' in present_objclasses and not b'rulepermit' in present_objclasses:
             # For external groups or non-posix groups,
             # there is no ipantgroupattrs OC but the group entry
             # needs to be handled anyway
             oc = b'groupofnames'
+        elif b'organizationalunit' in present_objclasses:
+            oc = b'organizationalunit'
 
         return oc
 
@@ -260,14 +288,24 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
         # or groups outside of the groups container
         objclass = self._get_objclass(attributes)
         entry_dn = DN(dn)
+        attr_name = 'cn'
         if objclass == b'person':
-            if entry_dn.find(self.users_dn) != 1:
+            #rosa
+            if entry_dn.find(self.users_dn) != 1 and entry_dn.find(self.oues_dn) < 1:
                 logger.debug("Dropping syncrepl_entry for user %s", dn)
                 return
-        elif objclass == b'groupofnames':
-            if entry_dn.find(self.groups_dn) != 1:
+            #it's my
+            #else:
+            #    dn = str(DN(self.users_dn, self.api.env.basedn))
+        elif objclass == b'groupofnames' and objclass != b'rulepermit':
+            if entry_dn.find(self.groups_dn) != 1 and entry_dn.find(self.oues_dn) < 1:
                 logger.debug("Dropping syncrepl_entry for user %s", dn)
                 return
+        elif objclass == b'organizationalunit':
+            logger.debug("Adding ou with dn %s", dn)
+            attr_name = 'ou'
+            #return
+            #pass
         else:
             logger.debug("Dropping syncrepl_entry for %s", dn)
             return
@@ -280,7 +318,7 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
         if uuid in self.__data['uuids']:
             change_type = 'modify'
             previous_attrs = self.__data['uuids'][uuid]
-            if attributes == previous_attrs.get('syncrepl_attrs'):
+            if attributes == previous_attrs.get('syncrepl_attrs') and dn == previous_attrs['dn']:
                 logger.debug("No interesting change for %s, dropping", dn)
                 return
         else:
@@ -288,7 +326,8 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
         # Now we store our knowledge of the existence of this entry
         # (including the DN as an attribute for convenience)
         attrs['dn'] = dn
-        attrs['cn'] = attributes['cn'][0].decode('utf-8')
+        #attrs['cn'] = attributes['cn'][0].decode('utf-8')
+        attrs[attr_name] = attributes[attr_name][0].decode('utf-8')
         attrs['syncrepl_attrs'] = attributes
         self.__data['uuids'][uuid] = attrs
         # Debugging
@@ -297,6 +336,7 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
             self.application_mod[objclass](uuid, dn, attributes,
                                            previous_attrs)
         else:
+            logger.debug('application_add: start')
             self.application_add[objclass](uuid, dn, attributes)
 
     def syncrepl_delete(self, uuids):
@@ -339,9 +379,8 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
     # ---------------
     def user_add(self, uuid, entry_dn, newattrs):
         """Add a new user in the Global Catalog."""
-        logger.debug("user_add %s", entry_dn)
+        logger.debug("user_add %s" % entry_dn)
         dn = DN(entry_dn)
-
         # Create a new user entry from the attributes read in DS,
         # transform this entry to suit Global Catalog
         # (rename DN, member attributes, create SID ...)
@@ -360,12 +399,11 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
 
     def user_del(self, uuid, entry_dn, oldattrs):
         """Remove an existing user from the Global Catalog."""
-        logger.debug("user_del %s", entry_dn)
 
         # The corresponding GC entry must also be deleted but its GC-side DN
         # must be evaluated first by using the cn value.
         old_cn = oldattrs['cn']
-        gc_dn = get_dn_from_cn(self.api, old_cn)
+        gc_dn = get_dn_from_dn(old_cn, entry_dn)
 
         logger.debug("Deleting user from the Global Catalog %s", gc_dn)
         try:
@@ -389,12 +427,16 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
         # has changed on GC side, but not on DS side
         if oldattrs['cn'] != newattrs['cn'][0].decode('utf-8'):
             logger.debug("Need to update member: attribute in groups")
-            old_member = get_dn_from_cn(self.api, oldattrs['cn'])
-            new_member = get_dn_from_cn(self.api,
-                                        newattrs['cn'][0].decode('utf-8'))
+            #old_member = get_dn_from_cn(self.api, oldattrs['cn'])
+            old_member = get_dn_from_dn(oldattrs['cn'], entry_dn)
+            #new_member = get_dn_from_cn(self.api,
+            #                            newattrs['cn'][0].decode('utf-8'))
+            new_member = get_dn_from_dn(newattrs['cn'][0].decode('utf-8'), entry_dn)
             for group in newattrs.get('memberof', []):
+                #change rosa add ldap_conn
                 gc_group_dn = rename_group_dn(self.api,
-                                              DN(group.decode('utf-8')))
+                                              DN(group.decode('utf-8')), self.gc_conn)
+                #
                 mods = [(ldap.MOD_DELETE, 'member', old_member),
                         (ldap.MOD_ADD, 'member', new_member)]
                 self.gc_conn.modify_s(gc_group_dn, mods)
@@ -404,7 +446,6 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
     # ----------------
     def group_add(self, uuid, entry_dn, newattrs):
         """Add a new group in the Global Catalog."""
-        logger.debug("group_add %s", entry_dn)
         dn = DN(entry_dn)
 
         # Create a new group entry from the attributes read in DS,
@@ -439,14 +480,19 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
 
         # The corresponding GC entry must also be deleted but its GC-side DN
         # must be evaluated first by using the cn value.
+        #old_cn = oldattrs['cn']
+        #gc_dn = get_dn_from_cn(self.api, old_cn)
+
         old_cn = oldattrs['cn']
-        gc_dn = get_dn_from_cn(self.api, old_cn)
+        gc_dn = get_dn_from_dn(old_cn, entry_dn)
 
         logger.debug("Deleting group from the Global Catalog %s", gc_dn)
         try:
             self.gc_conn.delete_entry(gc_dn)
         except errors.NotFound:
             logger.debug("Group entry already deleted %s", gc_dn)
+        except Exception as e:
+            logger.error("Error delete group. Error: %s", str(e))
 
     def group_mod(self, uuid, entry_dn, newattrs, oldattrs):
         """Modify an existing group in the Global Catalog."""
@@ -458,3 +504,52 @@ class GCSyncer(ReconnectLDAPObject, SyncreplConsumer):
         logger.debug("Syncing group in the Global Catalog (del+add)")
         self.group_del(uuid, oldattrs['dn'], oldattrs)
         self.group_add(uuid, entry_dn, newattrs)
+
+    # ----------------
+    # organizationalUnit operations
+    # ----------------
+    def ou_add(self, uuid, entry_dn, newattrs):
+        """Add a new organizational unit in the Global Catalog."""
+        dn = DN(entry_dn)
+
+        # Create a new organizational unit entry from the attributes read in DS,
+        # transform this entry to suit Global Catalog
+        # (rename DN, member attributes, create SID ...)
+        # and add the transformed entry in the GC
+        entry = self._create_entry_from_attrs(dn, newattrs)
+
+        try:
+            ldif_add = self.gc.create_ldif_ou(uuid, entry)
+        except ValueError as e:
+            logger.error("Failed to create GC entry based on %s (%s)",
+                         entry_dn, e)
+            del self.__data['uuids'][uuid]
+            return
+        logger.debug("Adding ou to the Global Catalog/n%s" % ldif_add)
+        parser = AddLDIF(ldif_add, self.gc_conn)
+        parser.parse()
+
+    def ou_del(self, uuid, entry_dn, oldattrs):
+        #return
+        """Remove an existing organizational unit from the Global Catalog."""
+
+        # The corresponding GC entry must also be deleted but its GC-side DN
+        # must be evaluated first by using the cn value.
+        entry_dn_str = str(entry_dn)
+        gc_dn = DN(entry_dn_str.replace('cn=ou,cn=dynamicdirectory,', ''))
+
+        logger.debug("Deleting organizational unit from the Global Catalog %s", gc_dn)
+        try:
+            self.gc_conn.delete_entry(gc_dn)
+        except errors.NotFound:
+            logger.warning("Organizational unit entry already deleted %s", gc_dn)
+
+    def ou_mod(self, uuid, entry_dn, newattrs, oldattrs):
+        """Modify an existing organizational unit in the Global Catalog."""
+
+        # As we are only monitoring leaf entries, it is easier
+        # to simply del the previous one and create a new one instead
+        # of checking each attribute that was changed
+        logger.debug("Syncing organizational unit in the Global Catalog (del+add)")
+        self.ou_del(uuid, oldattrs['dn'], oldattrs)
+        self.ou_add(uuid, entry_dn, newattrs)

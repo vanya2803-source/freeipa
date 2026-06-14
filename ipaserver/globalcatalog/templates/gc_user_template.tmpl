@@ -1,7 +1,7 @@
 {% macro first_val(attr) -%}
     {{ entry[attr][0] }}
 {%- endmacro %}
-dn: cn={{ first_val('cn') }},cn=users,{{ suffix }}
+dn: cn={{ first_val('cn') }},{{ suffix }}
 objectClass: top
 objectClass: person
 objectClass: organizationalPerson

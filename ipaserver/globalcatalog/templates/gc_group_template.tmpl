@@ -1,7 +1,7 @@
 {%- set ns = namespace(objectclasses=['top', 'ad-top', 'group', 'securityprincipal', 'nsmemberof', 'gcobject']) -%}
 {%- import "gc_base.tmpl" as base -%}
 {{- base.add_objectclass('gidnumber', 'posixgroup', entry, ns) -}}
-dn: cn={{ pkey }},cn=users,{{ suffix }}
+dn: cn={{ pkey }},{{ suffix }}
 cn: {{ pkey }}
 {%- for el in ns.objectclasses %}
 objectclass: {{ el }}

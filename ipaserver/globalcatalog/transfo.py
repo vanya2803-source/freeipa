@@ -4,6 +4,7 @@ from samba.dcerpc import security
 from samba.ndr import ndr_pack
 import struct
 import uuid
+import logging
 
 from ipalib import api
 from ipalib.constants import IPA_SID_FAMILY_PREFIX
@@ -15,6 +16,10 @@ GROUP_TYPE_UNIVERSAL_GROUP = 0x00000008
 GROUP_TYPE_SECURITY_ENABLED = 0x80000000
 GROUP_TYPE_OFFSET = 0x100000000
 
+#
+logging.basicConfig(level=logging.INFO)
+#
+logger = logging.getLogger(__name__)
 
 def transform_sid_value(sid):
     """Transforms a SID from a string to an AD-compatible format."""
@@ -76,19 +81,21 @@ def rename_dn(api, dn, conn):
     If the entry is in the container for groups, we assume it's a group DN
     and simply need to build a new dn from CN=..,CN=users,$suffix.
     """
-    users_dn = DN(api.env.container_user, api.env.basedn)
-    groups_dn = DN(api.env.container_group, api.env.basedn)
+    oc = conn.get_entry(
+            #dn, ['objectClass', "cn"], time_limit=0, size_limit=-1)
+            dn, ['objectClass', "cn"], time_limit=-1, size_limit=-1)
 
-    if dn.find(users_dn) == 1:
+    user_cn = oc.single_value['cn']
+
+    if 'person' in oc['objectclass']:
         # The member value is right below the user container
         # Need to find the CN single_value
-        user = conn.get_entry(
-            dn, ["cn"], time_limit=0, size_limit=-1)
-        user_cn = user.single_value['cn']
-        return 'cn={},cn=users,{}'.format(user_cn, api.env.basedn)
-    if dn.find(groups_dn) == 1:
+        return str(get_dn_from_dn(user_cn, dn))
+
+    if 'ipausergroup' in oc['objectclass'] and not 'groupofurls' in oc['objectclass']:
         # The member value is right below the group container
-        return '{},cn=users,{}'.format(dn[0], api.env.basedn)
+        return str(get_dn_from_dn(user_cn, dn))
+
     # Unable to find a corresponding member
     raise ValueError
 
@@ -98,7 +105,10 @@ def rename_group_members(api, group, conn):
     new_member_attr = []
     for memberDN in group.get('member', []):
         try:
-            gc_dn = rename_dn(api, memberDN, conn)
+            try:
+                gc_dn = rename_dn(api, memberDN, conn)
+            except:
+                continue
             new_member_attr.append(DN(gc_dn))
         except ValueError:
             # Unable to rename DN of the member, keep as-is
@@ -107,8 +117,11 @@ def rename_group_members(api, group, conn):
     # If the group is an external group, it also contains ipaexternalmember
     # they are transformed into member: cn=SID,CN=ForeignSecurityPrincipals,..
     for memberSid in group.get('ipaexternalmember', []):
+        #try:
         memberDN = DN(
             ('cn', memberSid), api.env.container_fsp, api.env.basedn)
+        #except:
+        #    continue
         new_member_attr.append(memberDN)
         # TODO
         # We also need to create the entry memberDN if it does not exist
@@ -140,7 +153,7 @@ def get_groupType(group):
     return groupType
 
 
-def rename_group_dn(api, group_dn):
+def rename_group_dn(api, group_dn, conn):
     """Transform a group DN from 389 side to Global Catalog side.
 
     In 389-ds the group entry looks like cn=...,cn=groups,cn=accounts,$base
@@ -150,15 +163,17 @@ def rename_group_dn(api, group_dn):
     group_dn: DN value
     return: a DN value
     """
-    groups_dn = DN(api.env.container_group, api.env.basedn)
-    if group_dn.find(groups_dn) != 1:
-        raise ValueError
+    #conn = api.Backend.ldap2
+    #groups_dn = DN(api.env.container_group, api.env.basedn)
+    #if group_dn.find(groups_dn) != 1:
+    #    raise ValueError
     # The memberof value is right below the group container
     # rename and return
-    return DN(group_dn[0], 'cn=users', api.env.basedn)
+    #return DN(group_dn[0], 'cn=users', api.env.basedn)
+    return DN(rename_dn(api, group_dn, conn))
 
 
-def rename_memberof(api, user):
+def rename_memberof(api, user, conn):
     """Fix the memberof attribute of a user/group entry
 
     In IdM the groups are below cn=groups,cn=accounts,$suffix but in
@@ -167,14 +182,33 @@ def rename_memberof(api, user):
     new_memberof_attr = []
     for groupDN in user.get('memberof', []):
         try:
-            gc_groupDN = rename_group_dn(api, groupDN)
+            gc_groupDN = rename_group_dn(api, groupDN, conn)
             new_memberof_attr.append(gc_groupDN)
             continue
         except ValueError:
             # The memberof is not in the group container, keep as-is
             new_memberof_attr.append(groupDN)
+        except Exception as e:
+            #logger.error("ERROR: rename_memberof: %s", str(e))
+            new_memberof_attr.append(groupDN)
 
     user['memberof'] = new_memberof_attr
+
+
+#rosa
+def get_dn_from_dn(cn, dn):
+    entry_dn = DN(dn)
+    suffix = str(entry_dn[1:])
+    if 'cn=users' in suffix:
+        suffix = suffix.replace('cn=accounts,', '')
+    elif 'cn=groups' in suffix:
+        suffix = suffix.replace('cn=groups,cn=accounts,', 'cn=users,')
+    else:
+        suffix = suffix.replace('cn=ou,cn=dynamicdirectory,', '')
+
+    dn = 'cn={},{}'.format(cn, suffix)
+
+    return DN(dn)
 
 
 def get_dn_from_cn(api, cn):
@@ -197,9 +231,22 @@ class GCTransformer:
         jinja_env = Environment(loader=loader)
         self.user_template = jinja_env.get_template('gc_user_template.tmpl')
         self.group_template = jinja_env.get_template('gc_group_template.tmpl')
+        self.ou_template = jinja_env.get_template('gc_ou_template.tmpl')
         self.fsp_template = jinja_env.get_template('gc_fsp_template.tmpl')
         self.api = api
         self.ldap_conn = conn
+
+    #rosa
+    def create_suffix(self, dn):
+        suffix_source = str(dn[1:]) #.replace('cn=ou,cn=dynamicdirectory,', '')
+        if 'cn=users' in suffix_source:
+            suffix = suffix_source.replace('cn=accounts,', '')
+        elif 'cn=groups' in suffix_source:
+            suffix = 'cn=users,%s' % suffix_source.replace('cn=groups,cn=accounts,', '')
+        else:
+            suffix = suffix_source.replace('cn=ou,cn=dynamicdirectory,', '')
+
+        return suffix
 
     def create_ldif_user(self, uuid, entry):
         """Creates a LDIF allowing to add the entry
@@ -209,12 +256,16 @@ class GCTransformer:
         # the uid value is multivalued, extract the right one as primary key
         # (i.e. the one from the DN)
         pkey = entry.dn[0][0].value
+        suffix = self.create_suffix(entry.dn)
         sid = transform_sid(entry)
         guid = transform_gid(entry.single_value['ipauniqueid'])
-        rename_memberof(api, entry)
+        #change rosa add ldap_conn
+        rename_memberof(api, entry, self.ldap_conn)
+        #
         ldif_add = self.user_template.render(
             entry=entry, pkey=pkey, sid=sid, guid=guid,
-            suffix=api.env.basedn,
+            suffix=suffix,
+            #suffix=api.env.basedn,
             entryuuid=uuid)
         return ldif_add
 
@@ -225,16 +276,52 @@ class GCTransformer:
         """
         # the cn value is multivalued, extract the right one as primary key
         # (i.e. the one from the DN)
+
+        #GentIT
+        #for memberDN in entry.get('member', []):
+        #    if not 'cn=' in memberDN[:3]:
+        #        del entry['member'][memberDN]
+        #
+
         pkey = entry.dn[0][0].value
+        suffix = self.create_suffix(entry.dn)
         sid = transform_sid(entry)
         guid = transform_gid(entry.single_value['ipauniqueid'])
         groupType = get_groupType(entry)
         rename_group_members(self.api, entry, conn=self.ldap_conn)
-        rename_memberof(api, entry)
+        #change rosa add ldap_conn
+        rename_memberof(api, entry, self.ldap_conn)
+        #
         ldif_add = self.group_template.render(
             entry=entry, pkey=pkey, guid=guid,
-            sid=sid, suffix=api.env.basedn, groupType=groupType,
+            sid=sid,
+            #suffix=api.env.basedn,
+            suffix=suffix,
+            groupType=groupType,
             entryuuid=uuid)
+        return ldif_add
+
+    def create_ldif_ou(self, uuid, entry):
+        """Creates a LDIF allowing to add the entry
+
+        entry: the input organizational unit entry
+        """
+        # the uid value is multivalued, extract the right one as primary key
+        # (i.e. the one from the DN)
+        suffix = str(entry.dn[1:]) #.replace('cn=ou,cn=dynamicdirectory,', '')
+        suffix = suffix.replace('cn=ou,cn=dynamicdirectory,', '')
+        pkey = entry.dn[0][0].value
+        sid = None
+        try:
+            guid = transform_gid(entry.single_value['ipauniqueid'])
+        except:
+            return
+        #guid = transform_gid(entry.single_value['ipauniqueid'])
+        ldif_add = self.ou_template.render(
+            entry=entry, pkey=pkey, guid=guid,
+            suffix=suffix,
+            entryuuid=uuid)
+
         return ldif_add
 
     def create_ldif_foreignsecurityprincipal(self, sidstring):
